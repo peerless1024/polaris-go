@@ -1,0 +1,413 @@
+// Tencent is pleased to support the open source community by making polaris-go available.
+//
+// Copyright (C) 2021 Tencent. All rights reserved.
+//
+// Licensed under the BSD 3-Clause License (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://opensource.org/licenses/BSD-3-Clause
+//
+// Unless required by applicable law or agreed to in writing, software distributed
+// under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+// CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
+package polaris
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	apimodel "github.com/polarismesh/specification/source/go/api/v1/model"
+	apiservice "github.com/polarismesh/specification/source/go/api/v1/service_manage"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+
+	sdkapi "github.com/polarismesh/polaris-go/api"
+	"github.com/polarismesh/polaris-go/pkg/config"
+	"github.com/polarismesh/polaris-go/pkg/model"
+)
+
+type agentDiscoveryHandler func(
+	context.Context, *apiservice.DiscoverRequest, metadata.MD,
+) (*apiservice.DiscoverResponse, error)
+
+type agentDiscoveryGRPCServer struct {
+	apiservice.UnimplementedPolarisGRPCServer
+	handler agentDiscoveryHandler
+}
+
+func (s *agentDiscoveryGRPCServer) Discover(stream apiservice.PolarisGRPC_DiscoverServer) error {
+	req, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	headers, _ := metadata.FromIncomingContext(stream.Context())
+	resp, err := s.handler(stream.Context(), req, headers)
+	if err != nil {
+		return err
+	}
+	if resp == nil {
+		return status.Error(codes.Internal, "empty test response")
+	}
+	return stream.Send(resp)
+}
+
+type capturedAgentDiscoveryRequest struct {
+	request *apiservice.DiscoverRequest
+	headers metadata.MD
+}
+
+type agentDiscoveryCallResult struct {
+	token    string
+	response *model.DiscoverAgentServicesResponse
+	err      error
+}
+
+func startAgentDiscoveryServer(t *testing.T, server apiservice.PolarisGRPCServer) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	grpcServer := grpc.NewServer()
+	apiservice.RegisterPolarisGRPCServer(grpcServer, server)
+	go func() {
+		_ = grpcServer.Serve(listener)
+	}()
+	t.Cleanup(func() {
+		grpcServer.Stop()
+		_ = listener.Close()
+	})
+	return listener.Addr().String()
+}
+
+func newAgentDiscoverySDKContext(t *testing.T, address string) sdkapi.SDKContext {
+	t.Helper()
+	cfg := config.NewDefaultConfiguration([]string{address})
+	cfg.GetGlobal().GetAPI().SetTimeout(2 * time.Second)
+	sdkContext, err := sdkapi.InitContextByConfig(cfg)
+	require.NoError(t, err)
+	return sdkContext
+}
+
+func newAgentCatalogResponse(
+	namespace, revision string, services ...*apiservice.Service,
+) *apiservice.DiscoverResponse {
+	header := &apiservice.Service{
+		Namespace:   wrapperspb.String(namespace),
+		ServiceType: apiservice.ServiceType_SERVICE_TYPE_AI_AGENT,
+	}
+	if revision != "" {
+		header.Revision = wrapperspb.String(revision)
+	}
+	return &apiservice.DiscoverResponse{
+		Code:     wrapperspb.UInt32(uint32(apimodel.Code_ExecuteSuccess)),
+		Info:     wrapperspb.String("success"),
+		Type:     apiservice.DiscoverResponse_SERVICES,
+		Service:  header,
+		Services: services,
+	}
+}
+
+func newAgentCatalogService(namespace, name string, serviceMetadata map[string]string) *apiservice.Service {
+	return &apiservice.Service{
+		Namespace:   wrapperspb.String(namespace),
+		Name:        wrapperspb.String(name),
+		ServiceType: apiservice.ServiceType_SERVICE_TYPE_AI_AGENT,
+		Metadata:    serviceMetadata,
+	}
+}
+
+func newAgentDiscoveryCallContext(token string) context.Context {
+	return metadata.NewOutgoingContext(
+		context.Background(), metadata.Pairs("x-polaris-token", token))
+}
+
+func TestAgentDiscoveryRootAPIQueriesTypedCatalog(t *testing.T) {
+	captured := make(chan capturedAgentDiscoveryRequest, 1)
+	server := &agentDiscoveryGRPCServer{handler: func(
+		_ context.Context, req *apiservice.DiscoverRequest, headers metadata.MD,
+	) (*apiservice.DiscoverResponse, error) {
+		captured <- capturedAgentDiscoveryRequest{request: req, headers: headers}
+		return newAgentCatalogResponse("Production", "catalog-revision-1",
+			newAgentCatalogService("Production", "billing-refunds", map[string]string{
+				"ai-agent-card-url": "https://agent.example/card",
+			}),
+			newAgentCatalogService("External", "exported-agent", nil),
+		), nil
+	}}
+	sdkContext := newAgentDiscoverySDKContext(t, startAgentDiscoveryServer(t, server))
+	defer sdkContext.Destroy()
+
+	response, err := NewAgentDiscoveryAPIByContext(sdkContext).DiscoverAgentServices(
+		newAgentDiscoveryCallContext("call-token"),
+		&model.DiscoverAgentServicesRequest{Namespace: "Production"})
+	require.NoError(t, err)
+	assert.Equal(t, "catalog-revision-1", response.CatalogRevision)
+	require.Len(t, response.Services, 1)
+	assert.Equal(t, "Production", response.Services[0].Namespace)
+	assert.Equal(t, "billing-refunds", response.Services[0].Name)
+	assert.Equal(t, model.ServiceTypeAIAgent, response.Services[0].Type)
+	assert.Equal(t, "https://agent.example/card",
+		response.Services[0].Metadata["ai-agent-card-url"])
+
+	request := <-captured
+	assert.Equal(t, apiservice.DiscoverRequest_SERVICES, request.request.GetType())
+	require.NotNil(t, request.request.GetService())
+	assert.Equal(t, "Production", request.request.GetService().GetNamespace().GetValue())
+	assert.Equal(t, apiservice.ServiceType_SERVICE_TYPE_AI_AGENT,
+		request.request.GetService().GetServiceType())
+	assert.Nil(t, request.request.GetService().GetRevision())
+	assert.Equal(t, []string{"call-token"}, request.headers.Get("x-polaris-token"))
+	require.Len(t, request.headers.Get("request-id"), 1)
+	assert.NotEmpty(t, request.headers.Get("request-id")[0])
+}
+
+func TestAgentDiscoveryIsolatesConcurrentCallCredentials(t *testing.T) {
+	requestIDs := make(chan string, 64)
+	server := &agentDiscoveryGRPCServer{handler: func(
+		_ context.Context, _ *apiservice.DiscoverRequest, headers metadata.MD,
+	) (*apiservice.DiscoverResponse, error) {
+		tokens := headers.Get("x-polaris-token")
+		if len(tokens) != 1 {
+			return nil, status.Error(codes.Unauthenticated, "missing call token")
+		}
+		ids := headers.Get("request-id")
+		if len(ids) != 1 || ids[0] == "" {
+			return nil, status.Error(codes.InvalidArgument, "missing request id")
+		}
+		requestIDs <- ids[0]
+		return newAgentCatalogResponse("Production", "catalog-revision-1",
+			newAgentCatalogService("Production", tokens[0], nil),
+		), nil
+	}}
+	sdkContext := newAgentDiscoverySDKContext(t, startAgentDiscoveryServer(t, server))
+	defer sdkContext.Destroy()
+	discovery := NewAgentDiscoveryAPIByContext(sdkContext)
+
+	const calls = 32
+	results := make(chan agentDiscoveryCallResult, calls)
+	var waitGroup sync.WaitGroup
+	for index := 0; index < calls; index++ {
+		token := "token-a"
+		if index%2 == 1 {
+			token = "token-b"
+		}
+		waitGroup.Add(1)
+		go func() {
+			defer waitGroup.Done()
+			response, err := discovery.DiscoverAgentServices(
+				newAgentDiscoveryCallContext(token),
+				&model.DiscoverAgentServicesRequest{Namespace: "Production"})
+			results <- agentDiscoveryCallResult{token: token, response: response, err: err}
+		}()
+	}
+	waitGroup.Wait()
+	close(results)
+
+	for result := range results {
+		require.NoError(t, result.err)
+		require.Len(t, result.response.Services, 1)
+		assert.Equal(t, result.token, result.response.Services[0].Name)
+	}
+	close(requestIDs)
+	uniqueRequestIDs := make(map[string]struct{}, calls)
+	for requestID := range requestIDs {
+		assert.NotEmpty(t, requestID)
+		uniqueRequestIDs[requestID] = struct{}{}
+	}
+	assert.Len(t, uniqueRequestIDs, calls)
+}
+
+func TestAgentDiscoveryAllowsEmptyCatalog(t *testing.T) {
+	server := &agentDiscoveryGRPCServer{handler: func(
+		context.Context, *apiservice.DiscoverRequest, metadata.MD,
+	) (*apiservice.DiscoverResponse, error) {
+		return newAgentCatalogResponse("Production", ""), nil
+	}}
+	sdkContext := newAgentDiscoverySDKContext(t, startAgentDiscoveryServer(t, server))
+	defer sdkContext.Destroy()
+
+	response, err := NewAgentDiscoveryAPIByContext(sdkContext).DiscoverAgentServices(
+		context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+	require.NoError(t, err)
+	assert.Empty(t, response.CatalogRevision)
+	assert.NotNil(t, response.Services)
+	assert.Empty(t, response.Services)
+}
+
+func TestAgentDiscoveryAcceptsMergedHeaderWithoutServiceType(t *testing.T) {
+	server := &agentDiscoveryGRPCServer{handler: func(
+		context.Context, *apiservice.DiscoverRequest, metadata.MD,
+	) (*apiservice.DiscoverResponse, error) {
+		response := newAgentCatalogResponse("Production", "catalog-revision-1",
+			newAgentCatalogService("Production", "billing-refunds", nil))
+		response.Service.ServiceType = apiservice.ServiceType_SERVICE_TYPE_MICROSERVICE
+		return response, nil
+	}}
+	sdkContext := newAgentDiscoverySDKContext(t, startAgentDiscoveryServer(t, server))
+	defer sdkContext.Destroy()
+
+	response, err := NewAgentDiscoveryAPIByContext(sdkContext).DiscoverAgentServices(
+		context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+	require.NoError(t, err)
+	require.Len(t, response.Services, 1)
+	assert.Equal(t, model.ServiceTypeAIAgent, response.Services[0].Type)
+}
+
+func TestAgentDiscoveryClassifiesServerResponses(t *testing.T) {
+	tests := []struct {
+		name     string
+		server   apiservice.PolarisGRPCServer
+		expected model.ErrCode
+	}{
+		{
+			name: "legacy catalog without typed entries",
+			server: &agentDiscoveryGRPCServer{handler: func(
+				context.Context, *apiservice.DiscoverRequest, metadata.MD,
+			) (*apiservice.DiscoverResponse, error) {
+				response := newAgentCatalogResponse("Production", "catalog-revision-1",
+					&apiservice.Service{
+						Namespace: wrapperspb.String("Production"),
+						Name:      wrapperspb.String("billing-refunds"),
+					})
+				response.Service.ServiceType = apiservice.ServiceType_SERVICE_TYPE_MICROSERVICE
+				return response, nil
+			}},
+			expected: model.ErrCodeAgentDiscoveryUnsupported,
+		},
+		{
+			name: "grpc permission denied",
+			server: &agentDiscoveryGRPCServer{handler: func(
+				context.Context, *apiservice.DiscoverRequest, metadata.MD,
+			) (*apiservice.DiscoverResponse, error) {
+				return nil, status.Error(codes.PermissionDenied, "denied")
+			}},
+			expected: model.ErrCodeUnauthorized,
+		},
+		{
+			name: "business access denied",
+			server: &agentDiscoveryGRPCServer{handler: func(
+				context.Context, *apiservice.DiscoverRequest, metadata.MD,
+			) (*apiservice.DiscoverResponse, error) {
+				return &apiservice.DiscoverResponse{
+					Code: wrapperspb.UInt32(uint32(apimodel.Code_NotAllowedAccess)),
+					Info: wrapperspb.String("denied"),
+				}, nil
+			}},
+			expected: model.ErrCodeUnauthorized,
+		},
+		{
+			name: "client api disabled",
+			server: &agentDiscoveryGRPCServer{handler: func(
+				context.Context, *apiservice.DiscoverRequest, metadata.MD,
+			) (*apiservice.DiscoverResponse, error) {
+				return &apiservice.DiscoverResponse{
+					Code: wrapperspb.UInt32(uint32(apimodel.Code_ClientAPINotOpen)),
+					Info: wrapperspb.String("disabled"),
+				}, nil
+			}},
+			expected: model.ErrCodeAgentDiscoveryUnsupported,
+		},
+		{
+			name: "data no change without snapshot",
+			server: &agentDiscoveryGRPCServer{handler: func(
+				context.Context, *apiservice.DiscoverRequest, metadata.MD,
+			) (*apiservice.DiscoverResponse, error) {
+				return &apiservice.DiscoverResponse{
+					Code: wrapperspb.UInt32(uint32(apimodel.Code_DataNoChange)),
+					Info: wrapperspb.String("no change"),
+				}, nil
+			}},
+			expected: model.ErrCodeInvalidResponse,
+		},
+		{
+			name:     "grpc method unimplemented",
+			server:   &apiservice.UnimplementedPolarisGRPCServer{},
+			expected: model.ErrCodeAgentDiscoveryUnsupported,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			sdkContext := newAgentDiscoverySDKContext(t, startAgentDiscoveryServer(t, test.server))
+			defer sdkContext.Destroy()
+			_, err := NewAgentDiscoveryAPIByContext(sdkContext).DiscoverAgentServices(
+				context.Background(),
+				&model.DiscoverAgentServicesRequest{Namespace: "Production"})
+			require.Error(t, err)
+			assert.Equal(t, test.expected, model.GetErrorCodeFromError(err))
+			if test.name == "business access denied" {
+				sdkErr, ok := err.(model.SDKError)
+				require.True(t, ok)
+				assert.Equal(t, uint32(apimodel.Code_NotAllowedAccess), sdkErr.ServerCode())
+			}
+		})
+	}
+}
+
+func TestAgentDiscoveryPreservesCallerCancellation(t *testing.T) {
+	received := make(chan struct{}, 1)
+	server := &agentDiscoveryGRPCServer{handler: func(
+		ctx context.Context, _ *apiservice.DiscoverRequest, _ metadata.MD,
+	) (*apiservice.DiscoverResponse, error) {
+		received <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	sdkContext := newAgentDiscoverySDKContext(t, startAgentDiscoveryServer(t, server))
+	defer sdkContext.Destroy()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	_, err := NewAgentDiscoveryAPIByContext(sdkContext).DiscoverAgentServices(
+		ctx, &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	select {
+	case <-received:
+	default:
+		t.Fatal("server did not receive the Agent discovery request")
+	}
+}
+
+func TestAgentDiscoveryStopsWhenSDKContextIsDestroyed(t *testing.T) {
+	received := make(chan struct{}, 1)
+	server := &agentDiscoveryGRPCServer{handler: func(
+		ctx context.Context, _ *apiservice.DiscoverRequest, _ metadata.MD,
+	) (*apiservice.DiscoverResponse, error) {
+		received <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	sdkContext := newAgentDiscoverySDKContext(t, startAgentDiscoveryServer(t, server))
+	result := make(chan error, 1)
+	go func() {
+		_, err := NewAgentDiscoveryAPIByContext(sdkContext).DiscoverAgentServices(
+			context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+		result <- err
+	}()
+
+	select {
+	case <-received:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not receive the Agent discovery request")
+	}
+	sdkContext.Destroy()
+	select {
+	case err := <-result:
+		require.Error(t, err)
+		assert.Equal(t, model.ErrCodeInvalidStateError, model.GetErrorCodeFromError(err))
+		assert.False(t, errors.Is(err, context.Canceled))
+	case <-time.After(2 * time.Second):
+		t.Fatal("Agent discovery did not stop after SDK context destroy")
+	}
+}
